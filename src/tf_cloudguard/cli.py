@@ -8,6 +8,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from tf_cloudguard.models import Severity
+from tf_cloudguard.remediator import DEFAULT_GEMINI_MODEL, remediate_terraform
 from tf_cloudguard.rules import scan_path
 from tf_cloudguard.topology import analyze_topology_path
 
@@ -151,4 +152,67 @@ def topology_cmd(
     if out is not None:
         out.write_text(topo.mermaid_diagram, encoding="utf-8")
         console.print(f"[green]Wrote Mermaid topology diagram to {out}[/green]")
+
+
+@app.command("remediate")
+def remediate_cmd(
+    target: Path = typer.Argument(..., help="Path to a .tf file or Terraform directory."),
+    model: str = typer.Option(
+        DEFAULT_GEMINI_MODEL,
+        "--model",
+        "-m",
+        help="Gemini 4 model (gemini-4-hydrogen, gemini-4-carbon, gemini-4-neon, gemini-4-argon).",
+    ),
+    max_retries: int = typer.Option(2, "--max-retries", help="Max stateful verification retries."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Preview remediation without calling Gemini API."),
+    apply: bool = typer.Option(False, "--apply", help="Overwrite target .tf file if closed-loop verification passes."),
+    output_format: str = typer.Option("table", "--format", "-f", help="Output format: table or json."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Optional path to write patched HCL."),
+) -> None:
+    """Generate a Gemini Interactions API HCL security patch and verify it closed-loop."""
+    result = remediate_terraform(
+        target,
+        model=model,
+        max_retries=max_retries,
+        dry_run=dry_run,
+        apply=apply,
+    )
+
+    if out is not None and result.patched_hcl:
+        out.write_text(result.patched_hcl, encoding="utf-8")
+
+    if output_format.lower() == "json":
+        typer.echo(result.model_dump_json(indent=2))
+        return
+
+    status = "[bold green]VERIFIED[/bold green]" if result.verified else (
+        "[bold yellow]DRY-RUN[/bold yellow]" if result.dry_run else "[bold red]UNVERIFIED[/bold red]"
+    )
+    console.print(
+        Panel.fit(
+            f"[bold]Target:[/bold] {result.target} | [bold]Status:[/bold] {status}\n"
+            f"[bold]Model:[/bold] {result.model} | [bold]Attempts:[/bold] {result.attempts}\n"
+            f"[bold]Initial Findings:[/bold] {result.initial_findings_count} | "
+            f"[bold]Initial Critical Paths:[/bold] {result.initial_critical_paths} | "
+            f"[bold]Initial Risk:[/bold] {result.initial_risk_score}/100",
+            title="tf-cloudguard AI Auto-Patcher & Closed-Loop Verifier",
+            border_style="green" if result.verified else "yellow",
+        )
+    )
+
+    if result.changes_summary:
+        console.print("[bold]Changes Summary:[/bold]")
+        for item in result.changes_summary:
+            console.print(f"  - {item}")
+
+    if result.unified_diff:
+        console.print("\n[bold]Unified Diff:[/bold]")
+        typer.echo(result.unified_diff)
+
+    if result.verification and not result.verification.passed:
+        console.print(
+            f"[red]Remaining findings: {len(result.verification.remaining_findings)}, "
+            f"critical paths: {result.verification.remaining_critical_paths}[/red]"
+        )
+        raise typer.Exit(code=1)
 
