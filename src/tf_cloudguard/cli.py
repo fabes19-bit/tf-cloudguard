@@ -9,6 +9,7 @@ from rich.table import Table
 
 from tf_cloudguard.models import Severity
 from tf_cloudguard.rules import scan_path
+from tf_cloudguard.topology import analyze_topology_path
 
 app = typer.Typer(
     name="tf-cloudguard",
@@ -80,3 +81,74 @@ def scan_cmd(
             finding.description,
         )
     console.print(table)
+
+
+@app.command("topology")
+def topology_cmd(
+    target: Path = typer.Argument(..., help="Path to a .tf file or Terraform directory."),
+    output_format: str = typer.Option(
+        "table", "--format", "-f", help="Output format: table, json, or mermaid."
+    ),
+    out: Path | None = typer.Option(
+        None, "--out", "-o", help="Optional output file path (e.g. topology.mmd or topology.json)."
+    ),
+) -> None:
+    """Analyze network exposure & blast-radius topology and export Mermaid diagrams."""
+    topo = analyze_topology_path(str(target))
+    fmt = output_format.lower()
+
+    if fmt == "mermaid":
+        if out is not None:
+            out.write_text(topo.mermaid_diagram, encoding="utf-8")
+            console.print(f"[green]Wrote Mermaid topology diagram to {out}[/green]")
+        else:
+            typer.echo(topo.mermaid_diagram)
+        return
+
+    if fmt == "json":
+        payload = topo.model_dump_json(indent=2)
+        if out is not None:
+            out.write_text(payload, encoding="utf-8")
+            console.print(f"[green]Wrote topology JSON to {out}[/green]")
+        else:
+            typer.echo(payload)
+        return
+
+    summary = topo.blast_radius_summary
+    console.print(
+        Panel.fit(
+            f"[bold]Target:[/bold] {topo.target}\n"
+            f"[bold]Overall Risk Score:[/bold] {topo.overall_risk_score}/100\n"
+            f"[bold]Reachable Nodes:[/bold] {summary.get('reachable_nodes', 0)} | "
+            f"[bold red]Critical Paths:[/bold red] {summary.get('critical_paths', 0)} | "
+            f"[bold]Exposed Data Stores:[/bold] {summary.get('exposed_data_stores', 0)}",
+            title="tf-cloudguard Network Exposure & Blast-Radius Topology",
+            border_style="cyan",
+        )
+    )
+
+    if not topo.exposure_paths:
+        console.print("[bold green]No critical internet-exposed attack paths detected.[/bold green]")
+    else:
+        table = Table(show_header=True, header_style="bold magenta")
+        table.add_column("Severity")
+        table.add_column("Blast Score", justify="right")
+        table.add_column("Target Asset")
+        table.add_column("Ports")
+        table.add_column("Attack Path")
+
+        for ep in topo.exposure_paths:
+            color = SEVERITY_COLORS.get(ep.severity, "white")
+            table.add_row(
+                f"[{color}]{ep.severity.value}[/{color}]",
+                str(ep.blast_radius_score),
+                ep.target_resource,
+                ", ".join(ep.exposed_ports) or "direct",
+                " -> ".join(ep.path),
+            )
+        console.print(table)
+
+    if out is not None:
+        out.write_text(topo.mermaid_diagram, encoding="utf-8")
+        console.print(f"[green]Wrote Mermaid topology diagram to {out}[/green]")
+
