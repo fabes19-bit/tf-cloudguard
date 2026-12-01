@@ -1,0 +1,43 @@
+name: tf-cloudguard CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: uv sync --dev
+
+      - name: Run unit test suite
+        run: uv run pytest -v
+
+      - name: Verify hardened Terraform stack passes CI gate
+        run: |
+          uv run tf-cloudguard audit examples/hardened_vpc_app.tf \
+            --fail-on high \
+            --output-dir artifacts/hardened
+
+      - name: Generate audit artifacts for vulnerable demo stack
+        run: |
+          uv run tf-cloudguard audit examples/vulnerable_vpc_app.tf \
+            --fail-on none \
+            --output-dir artifacts/vulnerable
+
+      - name: Upload audit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tf-cloudguard-audit-reports
+          path: artifacts/

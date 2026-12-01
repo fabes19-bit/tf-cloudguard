@@ -7,10 +7,17 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from tf_cloudguard.compliance import build_compliance_report, evaluate_fail_gate
 from tf_cloudguard.models import Severity
+from tf_cloudguard.parser import parse_terraform_path
 from tf_cloudguard.remediator import DEFAULT_GEMINI_MODEL, remediate_terraform
-from tf_cloudguard.rules import scan_path
-from tf_cloudguard.topology import analyze_topology_path
+from tf_cloudguard.reports import (
+    generate_html_report,
+    generate_markdown_report,
+    generate_sarif_json,
+)
+from tf_cloudguard.rules import evaluate_rules, scan_path
+from tf_cloudguard.topology import analyze_topology_path, build_topology
 
 app = typer.Typer(
     name="tf-cloudguard",
@@ -215,4 +222,110 @@ def remediate_cmd(
             f"critical paths: {result.verification.remaining_critical_paths}[/red]"
         )
         raise typer.Exit(code=1)
+
+
+@app.command("audit")
+def audit_cmd(
+    target: Path = typer.Argument(..., help="Path to a .tf file or Terraform directory."),
+    output_format: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="Output format: table, sarif, markdown, html, or json.",
+    ),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Write formatted report to this file."),
+    output_dir: Path | None = typer.Option(
+        None,
+        "--output-dir",
+        help="Optional directory to emit audit-report.sarif, audit-report.md, and audit-report.html.",
+    ),
+    fail_on: str = typer.Option(
+        "high",
+        "--fail-on",
+        help="CI severity gate: critical, high, medium, low, or none.",
+    ),
+) -> None:
+    """Run posture scan, exposure topology, CIS/SOC2/NIST compliance mapping, and CI gate."""
+    project = parse_terraform_path(target)
+    findings = evaluate_rules(project)
+    from tf_cloudguard.models import ScanReport
+
+    scan_report = ScanReport(
+        target=project.root_path,
+        files_scanned=project.files,
+        resource_count=len(project.resources),
+        findings=findings,
+    )
+    topo_report = build_topology(project, findings=findings)
+    comp_report = build_compliance_report(findings)
+
+    sarif_text = generate_sarif_json(scan_report)
+    md_text = generate_markdown_report(scan_report, topo_report, comp_report)
+    html_text = generate_html_report(scan_report, topo_report, comp_report)
+
+    if output_dir is not None:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "audit-report.sarif").write_text(sarif_text, encoding="utf-8")
+        (output_dir / "audit-report.md").write_text(md_text, encoding="utf-8")
+        (output_dir / "audit-report.html").write_text(html_text, encoding="utf-8")
+
+    fmt = output_format.lower()
+    if fmt == "sarif":
+        rendered = sarif_text
+    elif fmt in ("markdown", "md"):
+        rendered = md_text
+    elif fmt == "html":
+        rendered = html_text
+    elif fmt == "json":
+        rendered = json.dumps(
+            {
+                "scan": json.loads(scan_report.model_dump_json()),
+                "topology": json.loads(topo_report.model_dump_json()),
+                "compliance": json.loads(comp_report.model_dump_json()),
+            },
+            indent=2,
+        )
+    else:
+        rendered = ""
+
+    if out is not None and rendered:
+        out.write_text(rendered, encoding="utf-8")
+        console.print(f"[green]Wrote {fmt} audit report to {out}[/green]")
+    elif rendered:
+        typer.echo(rendered)
+    else:
+        console.print(
+            Panel.fit(
+                f"[bold]Target:[/bold] {scan_report.target}\n"
+                f"[bold]Findings:[/bold] {len(findings)} | "
+                f"[bold]Risk Score:[/bold] {topo_report.overall_risk_score}/100\n"
+                f"[bold]Compliance Pass Rate:[/bold] {comp_report.pass_rate_pct}% "
+                f"({comp_report.passed_controls}/{comp_report.total_controls} controls)\n"
+                f"[bold]CI Gate (--fail-on):[/bold] {fail_on.upper()}",
+                title="tf-cloudguard Compliance & CI Audit",
+                border_style="blue",
+            )
+        )
+        comp_table = Table(show_header=True, header_style="bold magenta")
+        comp_table.add_column("Framework")
+        comp_table.add_column("Control")
+        comp_table.add_column("Status")
+        comp_table.add_column("Findings", justify="right")
+        comp_table.add_column("Violating Rules")
+        for fw, ctrls in comp_report.frameworks.items():
+            for c in ctrls:
+                st_style = "green" if c.status == "PASS" else "bold red"
+                comp_table.add_row(
+                    fw,
+                    c.control_id,
+                    f"[{st_style}]{c.status}[/{st_style}]",
+                    str(c.finding_count),
+                    ", ".join(c.violating_rules) or "-",
+                )
+        console.print(comp_table)
+
+    if evaluate_fail_gate(findings, fail_on):
+        console.print(f"[bold red]CI Gate FAILED: findings meet or exceed '{fail_on.upper()}'.[/bold red]")
+        raise typer.Exit(code=1)
+
 
